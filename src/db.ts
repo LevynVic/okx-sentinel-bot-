@@ -28,12 +28,17 @@ db.exec(`
     eth_otm_put_strike  REAL, eth_otm_put_price  REAL,
     eth_otm_prem REAL, eth_iv REAL, eth_rv REAL, eth_iv_rank REAL,
 
-    bvol24h     REAL
+    bvol24h     REAL,
+
+    -- Delta strangle prices (fetched each snapshot during window)
+    d1000_call_price REAL DEFAULT 0, d1000_put_price REAL DEFAULT 0, d1000_strangle REAL DEFAULT 0,
+    d1500_call_price REAL DEFAULT 0, d1500_put_price REAL DEFAULT 0, d1500_strangle REAL DEFAULT 0,
+    d2000_call_price REAL DEFAULT 0, d2000_put_price REAL DEFAULT 0, d2000_strangle REAL DEFAULT 0
   );
 
-  CREATE INDEX IF NOT EXISTS idx_ts       ON snapshots(ts);
-  CREATE INDEX IF NOT EXISTS idx_window   ON snapshots(in_window, ts);
-  CREATE INDEX IF NOT EXISTS idx_dow      ON snapshots(dow, in_window);
+  CREATE INDEX IF NOT EXISTS idx_ts     ON snapshots(ts);
+  CREATE INDEX IF NOT EXISTS idx_window ON snapshots(in_window, ts);
+  CREATE INDEX IF NOT EXISTS idx_dow    ON snapshots(dow, in_window);
 
   CREATE TABLE IF NOT EXISTS x2_events (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -49,6 +54,40 @@ db.exec(`
     mins_after_open    INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_x2_ts ON x2_events(ts);
+
+  -- One row per trading day, per delta
+  -- Tracks min strangle and whether x2 was hit
+  CREATE TABLE IF NOT EXISTS daily_delta (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    date_str      TEXT NOT NULL,
+    dow           INTEGER NOT NULL,
+    delta         INTEGER NOT NULL,  -- 1000, 1500, 2000
+
+    -- Min strangle observed during window
+    min_strangle  REAL DEFAULT 0,
+    min_time      INTEGER DEFAULT 0, -- Kyiv minutes from 00:00 when min was seen
+    call_strike   REAL DEFAULT 0,
+    put_strike    REAL DEFAULT 0,
+
+    -- Entry and target (calculated from min_strangle)
+    entry         REAL DEFAULT 0,
+    x2_target     REAL DEFAULT 0,
+
+    -- X2 result
+    x2_hit        INTEGER DEFAULT 0,
+    x2_leg        TEXT DEFAULT '',   -- 'call' or 'put'
+    x2_hit_time   INTEGER DEFAULT 0, -- Kyiv minutes when x2 was hit
+    x2_hit_price  REAL DEFAULT 0,
+    net_pnl       REAL DEFAULT 0,
+
+    -- Value at exit times (for comparison)
+    prem_at_20    REAL DEFAULT 0,
+    prem_at_09    REAL DEFAULT 0,
+
+    UNIQUE(date_str, delta)
+  );
+  CREATE INDEX IF NOT EXISTS idx_dd_date  ON daily_delta(date_str);
+  CREATE INDEX IF NOT EXISTS idx_dd_delta ON daily_delta(delta, date_str);
 `);
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -63,12 +102,23 @@ export interface Snapshot {
   eth_otm_put_strike: number;  eth_otm_put_price: number;
   eth_otm_prem: number; eth_iv: number; eth_rv: number; eth_iv_rank: number;
   bvol24h: number;
+  d1000_call_price: number; d1000_put_price: number; d1000_strangle: number;
+  d1500_call_price: number; d1500_put_price: number; d1500_strangle: number;
+  d2000_call_price: number; d2000_put_price: number; d2000_strangle: number;
 }
 
 export interface X2Event {
   ts: number; asset: string; leg: string;
   construction_price: number; x2_target: number; trigger_price: number;
   dow: number; kyiv_h: number; kyiv_m: number; mins_after_open: number;
+}
+
+export interface DailyDelta {
+  date_str: string; dow: number; delta: number;
+  min_strangle: number; min_time: number; call_strike: number; put_strike: number;
+  entry: number; x2_target: number;
+  x2_hit: number; x2_leg: string; x2_hit_time: number; x2_hit_price: number; net_pnl: number;
+  prem_at_20: number; prem_at_09: number;
 }
 
 // ── Writes ─────────────────────────────────────────────────────────────────
@@ -80,7 +130,10 @@ const stmtInsertSnap = db.prepare(`
     btc_iv, btc_rv, btc_iv_rank,
     eth_spot, eth_atm_strike, eth_atm_prem,
     eth_otm_call_strike, eth_otm_call_price, eth_otm_put_strike, eth_otm_put_price, eth_otm_prem,
-    eth_iv, eth_rv, eth_iv_rank, bvol24h
+    eth_iv, eth_rv, eth_iv_rank, bvol24h,
+    d1000_call_price, d1000_put_price, d1000_strangle,
+    d1500_call_price, d1500_put_price, d1500_strangle,
+    d2000_call_price, d2000_put_price, d2000_strangle
   ) VALUES (
     @ts, @dow, @kyiv_h, @kyiv_m, @in_window,
     @btc_spot, @btc_atm_strike, @btc_atm_prem,
@@ -88,7 +141,10 @@ const stmtInsertSnap = db.prepare(`
     @btc_iv, @btc_rv, @btc_iv_rank,
     @eth_spot, @eth_atm_strike, @eth_atm_prem,
     @eth_otm_call_strike, @eth_otm_call_price, @eth_otm_put_strike, @eth_otm_put_price, @eth_otm_prem,
-    @eth_iv, @eth_rv, @eth_iv_rank, @bvol24h
+    @eth_iv, @eth_rv, @eth_iv_rank, @bvol24h,
+    @d1000_call_price, @d1000_put_price, @d1000_strangle,
+    @d1500_call_price, @d1500_put_price, @d1500_strangle,
+    @d2000_call_price, @d2000_put_price, @d2000_strangle
   )
 `);
 
@@ -97,8 +153,46 @@ const stmtInsertX2 = db.prepare(`
   VALUES (@ts, @asset, @leg, @construction_price, @x2_target, @trigger_price, @dow, @kyiv_h, @kyiv_m, @mins_after_open)
 `);
 
+// Upsert daily_delta: update min if new strangle is lower
+const stmtUpsertDelta = db.prepare(`
+  INSERT INTO daily_delta (date_str, dow, delta, min_strangle, min_time, call_strike, put_strike, entry, x2_target)
+  VALUES (@date_str, @dow, @delta, @strangle, @t, @call_strike, @put_strike, @entry, @x2_target)
+  ON CONFLICT(date_str, delta) DO UPDATE SET
+    min_strangle = CASE WHEN @strangle < min_strangle AND @strangle > 0 THEN @strangle ELSE min_strangle END,
+    min_time     = CASE WHEN @strangle < min_strangle AND @strangle > 0 THEN @t ELSE min_time END,
+    call_strike  = CASE WHEN @strangle < min_strangle AND @strangle > 0 THEN @call_strike ELSE call_strike END,
+    put_strike   = CASE WHEN @strangle < min_strangle AND @strangle > 0 THEN @put_strike  ELSE put_strike END,
+    entry        = CASE WHEN @strangle < min_strangle AND @strangle > 0 THEN @entry       ELSE entry END,
+    x2_target    = CASE WHEN @strangle < min_strangle AND @strangle > 0 THEN @x2_target   ELSE x2_target END
+`);
+
+const stmtMarkX2 = db.prepare(`
+  UPDATE daily_delta
+  SET x2_hit = 1, x2_leg = @leg, x2_hit_time = @t, x2_hit_price = @price, net_pnl = @pnl
+  WHERE date_str = @date_str AND delta = @delta AND x2_hit = 0
+`);
+
 export function saveSnapshot(s: Snapshot): void { stmtInsertSnap.run(s); }
 export function saveX2Event(e: X2Event): void   { stmtInsertX2.run(e); }
+
+export function upsertDailyDelta(date_str: string, dow: number, delta: number,
+  strangle: number, call_strike: number, put_strike: number,
+  entry: number, x2_target: number, kyiv_h: number, kyiv_m: number): void {
+  stmtUpsertDelta.run({ date_str, dow, delta, strangle, call_strike, put_strike, entry, x2_target, t: kyiv_h * 60 + kyiv_m });
+}
+
+export function markDeltaX2(date_str: string, delta: number, leg: string,
+  price: number, pnl: number, kyiv_h: number, kyiv_m: number): void {
+  stmtMarkX2.run({ date_str, delta, leg, price, pnl, t: kyiv_h * 60 + kyiv_m });
+}
+
+export function updateDeltaPremAt20(date_str: string, delta: number, prem: number): void {
+  db.prepare('UPDATE daily_delta SET prem_at_20 = ? WHERE date_str = ? AND delta = ?').run(prem, date_str, delta);
+}
+
+export function updateDeltaPremAt09(date_str: string, delta: number, prem: number): void {
+  db.prepare('UPDATE daily_delta SET prem_at_09 = ? WHERE date_str = ? AND delta = ?').run(prem, date_str, delta);
+}
 
 // ── Reads ──────────────────────────────────────────────────────────────────
 export function getLatest(): Snapshot | null {
@@ -106,9 +200,8 @@ export function getLatest(): Snapshot | null {
 }
 
 export function getToday(): Snapshot[] {
-  // Start of today in Kyiv time (UTC+2/+3)
-  const now = new Date();
   const offset = getKyivOffset() * 3600000;
+  const now = new Date();
   const kyivNow = new Date(now.getTime() + now.getTimezoneOffset() * 60000 + offset);
   kyivNow.setHours(0, 0, 0, 0);
   const startTs = kyivNow.getTime() - now.getTimezoneOffset() * 60000 - offset;
@@ -116,8 +209,8 @@ export function getToday(): Snapshot[] {
 }
 
 export function getLastNDays(days: number): Snapshot[] {
-  const since = Date.now() - days * 86400000;
-  return db.prepare('SELECT * FROM snapshots WHERE ts >= ? ORDER BY ts ASC').all(since) as Snapshot[];
+  return db.prepare('SELECT * FROM snapshots WHERE ts >= ? ORDER BY ts ASC')
+    .all(Date.now() - days * 86400000) as Snapshot[];
 }
 
 export function getAllWindowSnapshots(): Snapshot[] {
@@ -128,33 +221,36 @@ export function getAllX2Events(): X2Event[] {
   return db.prepare('SELECT * FROM x2_events ORDER BY ts DESC').all() as X2Event[];
 }
 
-export function getX2EventsCount(): number {
-  const row = db.prepare('SELECT COUNT(*) as cnt FROM x2_events').get() as any;
-  return row.cnt;
-}
-
 export function getTotalSnapshotCount(): number {
-  const row = db.prepare('SELECT COUNT(*) as cnt FROM snapshots').get() as any;
-  return row.cnt;
+  return (db.prepare('SELECT COUNT(*) as c FROM snapshots').get() as any).c;
 }
 
-// IV rank: % of last 30 days where IV was lower than current
+export function getTodayDeltas(): DailyDelta[] {
+  return db.prepare('SELECT * FROM daily_delta WHERE date_str = ? ORDER BY delta ASC')
+    .all(getKyivDateStr()) as DailyDelta[];
+}
+
+export function getAllDeltas(): DailyDelta[] {
+  return db.prepare('SELECT * FROM daily_delta ORDER BY date_str DESC, delta ASC').all() as DailyDelta[];
+}
+
+export function getDeltasByDelta(delta: number): DailyDelta[] {
+  return db.prepare('SELECT * FROM daily_delta WHERE delta = ? ORDER BY date_str DESC').all(delta) as DailyDelta[];
+}
+
 export function calcIvRank(asset: 'btc' | 'eth', currentIv: number): number {
-  const since = Date.now() - 30 * 86400000;
   const col = asset === 'btc' ? 'btc_iv' : 'eth_iv';
-  const rows = db.prepare(`SELECT ${col} as iv FROM snapshots WHERE ts >= ? AND ${col} > 0`).all(since) as any[];
-  if (rows.length < 10) return 50; // not enough data
-  const below = rows.filter(r => r.iv < currentIv).length;
-  return Math.round((below / rows.length) * 100);
+  const rows = db.prepare(`SELECT ${col} as iv FROM snapshots WHERE ts >= ? AND ${col} > 0`)
+    .all(Date.now() - 30 * 86400000) as any[];
+  if (rows.length < 10) return 50;
+  return Math.round((rows.filter(r => r.iv < currentIv).length / rows.length) * 100);
 }
 
-// Min OTM premium for the current trading day (window only)
-export function getDayMinOtmPrem(asset: 'btc' | 'eth'): number {
-  const today = getToday().filter(s => s.in_window === 1);
-  if (!today.length) return 0;
-  const col = asset === 'btc' ? 'btc_otm_prem' : 'eth_otm_prem';
-  const vals = today.map(s => (s as any)[col]).filter((v: number) => v > 0);
-  return vals.length ? Math.min(...vals) : 0;
+export function getKyivDateStr(): string {
+  const now = new Date();
+  const offset = getKyivOffset() * 3600000;
+  const kyiv = new Date(now.getTime() + now.getTimezoneOffset() * 60000 + offset);
+  return kyiv.toISOString().slice(0, 10);
 }
 
 function getKyivOffset(): number {

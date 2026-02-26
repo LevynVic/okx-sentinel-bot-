@@ -242,3 +242,50 @@ export async function collectAll(): Promise<CollectedData | null> {
     return null;
   }
 }
+
+// ── Fetch specific OTM strangle by delta offset or exact strikes ───────────
+export async function collectDeltaStrangle(
+  asset: 'BTC' | 'ETH',
+  spot: number,
+  offset: number,
+  exactCallStrike?: number,
+  exactPutStrike?: number
+): Promise<{ callStrike: number; callPrem: number; putStrike: number; putPrem: number }> {
+  const zero = { callStrike: 0, callPrem: 0, putStrike: 0, putPrem: 0 };
+  try {
+    const instData = await get(`${BASE}/public/instruments?instType=OPTION&uly=${asset}-USD`);
+    if (instData.code !== '0' || !instData.data?.length) return zero;
+
+    const instruments: Instrument[] = instData.data.map((i: any) => ({
+      instId: i.instId, expTime: i.expTime, stk: i.stk, optType: i.optType.toUpperCase()
+    }));
+
+    const expiry  = [...new Set(instruments.map(i => i.expTime))].sort()[0];
+    const expInst = instruments.filter(i => i.expTime === expiry);
+    const strikes = [...new Set(expInst.map(i => parseFloat(i.stk)))].sort((a, b) => a - b);
+
+    const callStrike = exactCallStrike ?? nearest(spot + offset, strikes);
+    const putStrike  = exactPutStrike  ?? nearest(spot - offset, strikes);
+
+    const callInst = expInst.find(i => parseFloat(i.stk) === callStrike && i.optType === 'C');
+    const putInst  = expInst.find(i => parseFloat(i.stk) === putStrike  && i.optType === 'P');
+    if (!callInst || !putInst) return { callStrike, callPrem: 0, putStrike, putPrem: 0 };
+
+    const [callTicker, putTicker] = await Promise.all([
+      get(`${BASE}/market/ticker?instId=${callInst.instId}`),
+      get(`${BASE}/market/ticker?instId=${putInst.instId}`),
+    ]);
+
+    const callT = callTicker.data?.[0];
+    const putT  = putTicker.data?.[0];
+    const refSpot = spot > 0 ? spot : callStrike; // fallback
+
+    const callPrem = callT ? midPrice(callT) * refSpot : 0;
+    const putPrem  = putT  ? midPrice(putT)  * refSpot : 0;
+
+    return { callStrike, callPrem, putStrike, putPrem };
+  } catch (e) {
+    console.error(`[OKX] collectDeltaStrangle error:`, e);
+    return zero;
+  }
+}

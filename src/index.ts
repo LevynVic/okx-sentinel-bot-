@@ -1,25 +1,26 @@
 import TelegramBot, { CallbackQuery, Message } from 'node-telegram-bot-api';
 import cron from 'node-cron';
-import { collectAll } from './okx';
+import { collectAll, collectDeltaStrangle } from './okx';
 import {
-  saveSnapshot, saveX2Event,
+  saveSnapshot, saveX2Event, upsertDailyDelta, markDeltaX2,
+  updateDeltaPremAt20, updateDeltaPremAt09,
   getLatest, getToday, getAllWindowSnapshots, getTotalSnapshotCount,
-  calcIvRank, Snapshot, X2Event, getAllX2Events, getLastNDays
+  getAllX2Events, getLastNDays, getTodayDeltas, getAllDeltas,
+  calcIvRank, getKyivDateStr,
+  Snapshot, X2Event, DailyDelta
 } from './db';
-import { formatStatus, formatStats, formatBest, formatDailySummary, formatCompareExit, formatNightStats } from './stats';
+import {
+  formatStatus, formatStats, formatBest, formatDailySummary,
+  formatCompareExit, formatNightStats, formatDeltas
+} from './stats';
 import { createWriteStream } from 'fs';
 import path from 'path';
 
 const TOKEN   = process.env.TELEGRAM_BOT_TOKEN!;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID!;
-
-// Commission per order (configurable)
 let COMMISSION = parseFloat(process.env.COMMISSION || '0.07');
 
-if (!TOKEN || !CHAT_ID) {
-  console.error('❌ Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID');
-  process.exit(1);
-}
+if (!TOKEN || !CHAT_ID) { console.error('❌ Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID'); process.exit(1); }
 
 const bot = new TelegramBot(TOKEN, { polling: true });
 
@@ -29,82 +30,141 @@ function getKyivTime() {
   const jan = new Date(now.getFullYear(), 0, 1).getTimezoneOffset();
   const jul = new Date(now.getFullYear(), 6, 1).getTimezoneOffset();
   const offset = now.getTimezoneOffset() < Math.max(jan, jul) ? 3 : 2;
-  const kyivMs = now.getTime() + now.getTimezoneOffset() * 60000 + offset * 3600000;
-  const kyiv = new Date(kyivMs);
-  return { h: kyiv.getHours(), m: kyiv.getMinutes(), s: kyiv.getSeconds(), dow: kyiv.getDay(), offset };
+  const kyiv = new Date(now.getTime() + now.getTimezoneOffset() * 60000 + offset * 3600000);
+  return { h: kyiv.getHours(), m: kyiv.getMinutes(), dow: kyiv.getDay() };
 }
 
-function isInWindow(h: number, m: number): boolean {
-  const t = h * 60 + m;
-  return t >= 10 * 60 + 30 && t < 16 * 60 + 30;
+const isInWindow = (h: number, m: number) => { const t = h*60+m; return t >= 10*60+30 && t < 16*60+30; };
+const isAt20     = (h: number, m: number) => h === 20 && m >= 0 && m < 5;
+const isAt09     = (h: number, m: number) => h === 9  && m >= 55;
+const ft         = (h: number, m: number) => `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}`;
+const fmins      = (t: number) => t > 0 ? ft(Math.floor(t/60), t%60) : '—';
+
+// ── Calc helpers ───────────────────────────────────────────────────────────
+function calcEntry(strangle: number): number {
+  const base = strangle * 1.10;
+  return base + base * COMMISSION * 4; // 4 orders in
+}
+function calcX2Target(entry: number): number {
+  return entry * 2 * (1 + COMMISSION * 2); // 2 orders out
+}
+function calcPnl(entry: number, legPrice: number): number {
+  return legPrice - entry - legPrice * COMMISSION * 2;
 }
 
-function isNightWindow(h: number, m: number): boolean {
-  const t = h * 60 + m;
-  return t >= 20 * 60 || t < 10 * 60;
+// ── In-memory state per day ────────────────────────────────────────────────
+// Tracks min strangle seen today per delta (to know current entry/target)
+const DELTAS = [1000, 1500, 2000] as const;
+type DeltaKey = typeof DELTAS[number];
+
+interface DeltaState {
+  minStrangle: number;
+  entry: number;
+  x2Target: number;
+  callStrike: number;
+  putStrike: number;
+  x2Fired: boolean;
 }
 
-// ── X2 tracker ─────────────────────────────────────────────────────────────
-const todayMin: Record<string, number> = { btc: 0, eth: 0 };
-const x2Fired: Set<string> = new Set();
+const deltaState: Record<DeltaKey, DeltaState> = {
+  1000: { minStrangle: 0, entry: 0, x2Target: 0, callStrike: 0, putStrike: 0, x2Fired: false },
+  1500: { minStrangle: 0, entry: 0, x2Target: 0, callStrike: 0, putStrike: 0, x2Fired: false },
+  2000: { minStrangle: 0, entry: 0, x2Target: 0, callStrike: 0, putStrike: 0, x2Fired: false },
+};
 
-function calcConstructionPrice(minOtm: number): number {
-  const entry = minOtm * 1.10;
-  // Commission on each leg at entry (4 legs = 4 orders)
-  const commissionEntry = entry * COMMISSION * 4;
-  return entry + commissionEntry;
+// Also track OTM min for general x2
+const otmMin: Record<string, number> = { btc: 0, eth: 0 };
+const otmX2Fired: Set<string> = new Set();
+
+function resetDailyState() {
+  for (const d of DELTAS) {
+    deltaState[d] = { minStrangle: 0, entry: 0, x2Target: 0, callStrike: 0, putStrike: 0, x2Fired: false };
+  }
+  otmMin.btc = 0; otmMin.eth = 0;
+  otmX2Fired.clear();
 }
 
-function calcX2Target(constructionPrice: number): number {
-  // Need leg to reach: construction * 2 + exit commission (2 orders)
-  const commissionExit = constructionPrice * 2 * COMMISSION * 2;
-  return constructionPrice * 2 + commissionExit;
+// ── Delta processing ───────────────────────────────────────────────────────
+async function processDelta(
+  delta: DeltaKey,
+  btcSpot: number,
+  kyivH: number, kyivM: number,
+  dow: number, dateStr: string
+) {
+  // Fetch current strangle prices for this delta
+  const prices = await collectDeltaStrangle('BTC', btcSpot, delta);
+  if (!prices.callPrem || !prices.putPrem) return;
+
+  const strangle = prices.callPrem + prices.putPrem;
+  const entry    = calcEntry(strangle);
+  const x2target = calcX2Target(entry);
+  const state    = deltaState[delta];
+
+  // Update min if lower
+  if (strangle > 0 && (state.minStrangle === 0 || strangle < state.minStrangle)) {
+    state.minStrangle = strangle;
+    state.entry       = entry;
+    state.x2Target    = x2target;
+    state.callStrike  = prices.callStrike;
+    state.putStrike   = prices.putStrike;
+  }
+
+  // Persist to DB (upsert updates min if lower)
+  upsertDailyDelta(dateStr, dow, delta, strangle, prices.callStrike, prices.putStrike, entry, x2target, kyivH, kyivM);
+
+  // Check x2: has any leg reached 2× the current entry (based on today's min)
+  if (state.x2Fired || state.minStrangle === 0) return;
+
+  const currentX2Target = state.x2Target;
+
+  for (const [leg, price] of [['call', prices.callPrem], ['put', prices.putPrem]] as [string, number][]) {
+    if (price >= currentX2Target) {
+      state.x2Fired = true;
+      const pnl = calcPnl(state.entry, price);
+      markDeltaX2(dateStr, delta, leg, price, pnl, kyivH, kyivM);
+
+      const isMain = delta === 1500;
+      const msg = [
+        `${isMain ? '🎯🎯' : '🎯'} *X2 по Δ${delta}!*`,
+        `BTC OTM ${leg.toUpperCase()} досяг \`$${price.toFixed(2)}\``,
+        ``,
+        `📉 Мін стренгл сьогодні: \`$${state.minStrangle.toFixed(2)}\``,
+        `🏗 Ціна входу (+10% +ком.): \`$${state.entry.toFixed(2)}\``,
+        `🎯 Ціль x2: \`$${currentX2Target.toFixed(2)}\``,
+        `📈 Чистий P&L: \`${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}\``,
+        `⏰ ${ft(kyivH, kyivM)} Київ`,
+      ].join('\n');
+      bot.sendMessage(CHAT_ID, msg, { parse_mode: 'Markdown' }).catch(console.error);
+      break;
+    }
+  }
 }
 
-function checkX2(snap: Snapshot, kyivH: number, kyivM: number, dow: number) {
-  const minsAfterOpen = kyivH * 60 + kyivM - (10 * 60 + 30);
-  const dateStr = new Date().toDateString();
-
+// ── OTM min x2 (general, not delta-specific) ──────────────────────────────
+function checkOtmX2(snap: Snapshot, kyivH: number, kyivM: number, dow: number, dateStr: string) {
   for (const asset of ['btc', 'eth'] as const) {
     const otmCall = asset === 'btc' ? snap.btc_otm_call_price : snap.eth_otm_call_price;
     const otmPut  = asset === 'btc' ? snap.btc_otm_put_price  : snap.eth_otm_put_price;
     const otmPrem = asset === 'btc' ? snap.btc_otm_prem       : snap.eth_otm_prem;
 
-    if (otmPrem > 0 && (todayMin[asset] === 0 || otmPrem < todayMin[asset])) {
-      todayMin[asset] = otmPrem;
-    }
-    if (todayMin[asset] <= 0) continue;
+    if (otmPrem > 0 && (otmMin[asset] === 0 || otmPrem < otmMin[asset])) otmMin[asset] = otmPrem;
+    if (otmMin[asset] <= 0) continue;
 
-    const constructionPrice = calcConstructionPrice(todayMin[asset]);
-    const x2Target = calcX2Target(constructionPrice);
+    const entry  = calcEntry(otmMin[asset]);
+    const x2tgt  = calcX2Target(entry);
 
     for (const [leg, price] of [['call', otmCall], ['put', otmPut]] as [string, number][]) {
-      const key = `${asset.toUpperCase()}-${leg}-${dateStr}`;
-      if (!x2Fired.has(key) && price >= x2Target) {
-        x2Fired.add(key);
-
-        const event: X2Event = {
-          ts: snap.ts, asset: asset.toUpperCase(), leg,
-          construction_price: constructionPrice,
-          x2_target: x2Target,
-          trigger_price: price,
-          dow, kyiv_h: kyivH, kyiv_m: kyivM,
-          mins_after_open: minsAfterOpen,
-        };
-        saveX2Event(event);
-
-        const msg = [
-          `🎯 *X2 ПОДІЯ!*`,
-          `${asset.toUpperCase()} OTM ${leg.toUpperCase()} = \`$${price.toFixed(2)}\``,
-          ``,
-          `💰 Мін OTM сьогодні: \`$${todayMin[asset].toFixed(2)}\``,
-          `🏗 Ціна конструкції (+10% +комісії): \`$${constructionPrice.toFixed(2)}\``,
-          `🎯 Ціль x2 (з комісіями): \`$${x2Target.toFixed(2)}\``,
-          `✅ Досягнуто: \`$${price.toFixed(2)}\``,
-          `⏰ ${String(kyivH).padStart(2,'0')}:${String(kyivM).padStart(2,'0')} Київ`,
-        ].join('\n');
-
-        bot.sendMessage(CHAT_ID, msg, { parse_mode: 'Markdown' }).catch(console.error);
+      const key = `${asset}-${leg}-${dateStr}`;
+      if (!otmX2Fired.has(key) && price >= x2tgt) {
+        otmX2Fired.add(key);
+        const pnl = calcPnl(entry, price);
+        saveX2Event({ ts: snap.ts, asset: asset.toUpperCase(), leg, construction_price: entry, x2_target: x2tgt, trigger_price: price, dow, kyiv_h: kyivH, kyiv_m: kyivM, mins_after_open: kyivH*60+kyivM-(10*60+30) });
+        bot.sendMessage(CHAT_ID, [
+          `🎯 *X2 (мін OTM)!* ${asset.toUpperCase()} ${leg.toUpperCase()}`,
+          `Мін OTM: \`$${otmMin[asset].toFixed(2)}\`  Вхід: \`$${entry.toFixed(2)}\`  Ціль: \`$${x2tgt.toFixed(2)}\``,
+          `✅ Ціна: \`$${price.toFixed(2)}\`  P&L: \`${pnl>=0?'+':''}$${pnl.toFixed(2)}\``,
+          `⏰ ${ft(kyivH, kyivM)} Київ`,
+        ].join('\n'), { parse_mode: 'Markdown' }).catch(console.error);
       }
     }
   }
@@ -112,333 +172,206 @@ function checkX2(snap: Snapshot, kyivH: number, kyivM: number, dow: number) {
 
 // ── Main collector ─────────────────────────────────────────────────────────
 async function runCollect(): Promise<Snapshot | null> {
-  console.log(`[${new Date().toISOString()}] Collecting...`);
   const data = await collectAll();
-  if (!data) { console.error('Collection failed'); return null; }
+  if (!data) return null;
 
   const { h, m, dow } = getKyivTime();
-  const inWindow  = isInWindow(h, m) ? 1 : 0;
-  const inNight   = isNightWindow(h, m) ? 1 : 0;
+  const inWindow = isInWindow(h, m) ? 1 : 0;
+  const dateStr  = getKyivDateStr();
 
-  const btcIvRank = calcIvRank('btc', data.btcIv);
-  const ethIvRank = calcIvRank('eth', data.ethIv);
+  // Fetch delta prices during window
+  let d1000 = { callStrike: 0, callPrem: 0, putStrike: 0, putPrem: 0 };
+  let d1500 = { callStrike: 0, callPrem: 0, putStrike: 0, putPrem: 0 };
+  let d2000 = { callStrike: 0, callPrem: 0, putStrike: 0, putPrem: 0 };
+
+  if (inWindow && data.btcSpot > 0) {
+    [d1000, d1500, d2000] = await Promise.all([
+      collectDeltaStrangle('BTC', data.btcSpot, 1000),
+      collectDeltaStrangle('BTC', data.btcSpot, 1500),
+      collectDeltaStrangle('BTC', data.btcSpot, 2000),
+    ]);
+  }
 
   const snap: Snapshot = {
     ts: Date.now(), dow, kyiv_h: h, kyiv_m: m, in_window: inWindow,
     btc_spot: data.btcSpot, btc_atm_strike: data.btcAtmStrike, btc_atm_prem: data.btcAtmPrem,
     btc_otm_call_strike: data.btcOtmCallStrike, btc_otm_call_price: data.btcOtmCallPrice,
-    btc_otm_put_strike: data.btcOtmPutStrike, btc_otm_put_price: data.btcOtmPutPrice,
-    btc_otm_prem: data.btcOtmPrem, btc_iv: data.btcIv, btc_rv: data.btcRv, btc_iv_rank: btcIvRank,
+    btc_otm_put_strike: data.btcOtmPutStrike,   btc_otm_put_price: data.btcOtmPutPrice,
+    btc_otm_prem: data.btcOtmPrem, btc_iv: data.btcIv, btc_rv: data.btcRv,
+    btc_iv_rank: calcIvRank('btc', data.btcIv),
     eth_spot: data.ethSpot, eth_atm_strike: data.ethAtmStrike, eth_atm_prem: data.ethAtmPrem,
     eth_otm_call_strike: data.ethOtmCallStrike, eth_otm_call_price: data.ethOtmCallPrice,
-    eth_otm_put_strike: data.ethOtmPutStrike, eth_otm_put_price: data.ethOtmPutPrice,
-    eth_otm_prem: data.ethOtmPrem, eth_iv: data.ethIv, eth_rv: data.ethRv, eth_iv_rank: ethIvRank,
+    eth_otm_put_strike: data.ethOtmPutStrike,   eth_otm_put_price: data.ethOtmPutPrice,
+    eth_otm_prem: data.ethOtmPrem, eth_iv: data.ethIv, eth_rv: data.ethRv,
+    eth_iv_rank: calcIvRank('eth', data.ethIv),
     bvol24h: data.bvol24h,
+    d1000_call_price: d1000.callPrem, d1000_put_price: d1000.putPrem, d1000_strangle: d1000.callPrem + d1000.putPrem,
+    d1500_call_price: d1500.callPrem, d1500_put_price: d1500.putPrem, d1500_strangle: d1500.callPrem + d1500.putPrem,
+    d2000_call_price: d2000.callPrem, d2000_put_price: d2000.putPrem, d2000_strangle: d2000.callPrem + d2000.putPrem,
   };
-
   saveSnapshot(snap);
-  if (inWindow) checkX2(snap, h, m, dow);
 
-  // Reset at midnight Kyiv
-  if (h === 0 && m < 5) {
-    todayMin.btc = 0; todayMin.eth = 0; x2Fired.clear();
+  if (inWindow) {
+    // Process each delta: update min + check x2
+    await Promise.all(DELTAS.map(d => processDelta(d, data.btcSpot, h, m, dow, dateStr)));
+    // Also check general OTM min x2
+    checkOtmX2(snap, h, m, dow, dateStr);
   }
 
-  console.log(`[${new Date().toISOString()}] Saved. BTC: $${data.btcSpot} OTM: $${data.btcOtmPrem?.toFixed(2)}`);
+  // Capture value at 20:00 and 09:55
+  if (isAt20(h, m)) {
+    for (const d of DELTAS) {
+      const st = deltaState[d];
+      const prem = d === 1000 ? snap.d1000_strangle : d === 1500 ? snap.d1500_strangle : snap.d2000_strangle;
+      if (prem > 0) updateDeltaPremAt20(dateStr, d, prem);
+    }
+  }
+  if (isAt09(h, m)) {
+    for (const d of DELTAS) {
+      const prem = d === 1000 ? snap.d1000_strangle : d === 1500 ? snap.d1500_strangle : snap.d2000_strangle;
+      if (prem > 0) updateDeltaPremAt09(dateStr, d, prem);
+    }
+  }
+
+  // Midnight reset
+  if (h === 0 && m < 5) resetDailyState();
+
+  console.log(`[${new Date().toISOString()}] BTC=$${data.btcSpot} OTM=$${data.btcOtmPrem?.toFixed(2)} d1500=$${(d1500.callPrem+d1500.putPrem).toFixed(2)}`);
   return snap;
 }
 
-// ── Menu builder ───────────────────────────────────────────────────────────
+// ── Menu ───────────────────────────────────────────────────────────────────
 function mainMenu() {
-  return {
-    inline_keyboard: [
-      [
-        { text: '📡 Статус', callback_data: 'status' },
-        { text: '🔄 Оновити', callback_data: 'refresh' },
-      ],
-      [
-        { text: '📅 Сьогодні', callback_data: 'stats_day' },
-        { text: '📅 Тиждень',  callback_data: 'stats_week' },
-      ],
-      [
-        { text: '🏆 Кращі входи', callback_data: 'best' },
-        { text: '🎯 X2 статистика', callback_data: 'x2stats' },
-      ],
-      [
-        { text: '📈 20:00 vs 09:59', callback_data: 'compare_exit' },
-        { text: '🌙 Нічна статистика', callback_data: 'night_stats' },
-      ],
-      [
-        { text: '⚙️ Комісія: ' + (COMMISSION * 100).toFixed(0) + '%', callback_data: 'commission' },
-        { text: '📥 Експорт CSV', callback_data: 'export' },
-      ],
-    ]
-  };
+  return { inline_keyboard: [
+    [{ text: '📡 Статус', callback_data: 'status' }, { text: '🔄 Оновити', callback_data: 'refresh' }],
+    [{ text: '📅 Сьогодні', callback_data: 'stats_day' }, { text: '📅 Тиждень', callback_data: 'stats_week' }],
+    [{ text: '📌 Дельти', callback_data: 'deltas' }, { text: '🎯 X2 статистика', callback_data: 'x2stats' }],
+    [{ text: '🏆 Кращі входи', callback_data: 'best' }, { text: '📈 20:00 vs 09:59', callback_data: 'compare_exit' }],
+    [{ text: '🌙 Нічна стат.', callback_data: 'night_stats' }, { text: `⚙️ Комісія ${(COMMISSION*100).toFixed(0)}%`, callback_data: 'commission' }],
+    [{ text: '📥 Експорт CSV', callback_data: 'export' }],
+  ]};
 }
+function backMenu() { return { inline_keyboard: [[{ text: '« Головне меню', callback_data: 'main_menu' }]] }; }
 
-function backMenu() {
-  return {
-    inline_keyboard: [[{ text: '« Головне меню', callback_data: 'main_menu' }]]
-  };
-}
-
-// ── Send/edit main menu ────────────────────────────────────────────────────
-async function sendMainMenu(chatId: number, snap: Snapshot | null) {
-  const { h, m } = getKyivTime();
-  const inW = snap && isInWindow(snap.kyiv_h, snap.kyiv_m);
-  const totalSnaps = getTotalSnapshotCount();
-
-  const header = [
-    `🤖 *OKX Sentinel*`,
-    `🕐 ${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')} Київ  |  ${inW ? '✅ У вікні' : '⏸ Поза вікном'}`,
-    snap ? `₿ \`$${snap.btc_spot.toFixed(0)}\`  OTM \`$${snap.btc_otm_prem.toFixed(2)}\`` : ``,
-    snap ? `Ξ \`$${snap.eth_spot.toFixed(0)}\`  OTM \`$${snap.eth_otm_prem.toFixed(2)}\`` : ``,
-    `_📦 Записів у БД: ${totalSnaps}_`,
-  ].filter(Boolean).join('\n');
-
-  return bot.sendMessage(chatId, header, {
-    parse_mode: 'Markdown',
-    reply_markup: mainMenu(),
-  });
-}
-
-async function editMainMenu(chatId: number, messageId: number, snap: Snapshot | null) {
+function menuHeader(): string {
+  const snap = getLatest();
   const { h, m } = getKyivTime();
   const inW = snap ? isInWindow(snap.kyiv_h, snap.kyiv_m) : false;
-  const totalSnaps = getTotalSnapshotCount();
+  const todayD = getTodayDeltas();
+  const d1500 = todayD.find(d => d.delta === 1500);
 
-  const header = [
+  return [
     `🤖 *OKX Sentinel*`,
-    `🕐 ${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')} Київ  |  ${inW ? '✅ У вікні' : '⏸ Поза вікном'}`,
-    snap ? `₿ \`$${snap.btc_spot.toFixed(0)}\`  OTM \`$${snap.btc_otm_prem.toFixed(2)}\`` : ``,
-    snap ? `Ξ \`$${snap.eth_spot.toFixed(0)}\`  OTM \`$${snap.eth_otm_prem.toFixed(2)}\`` : ``,
-    `_📦 Записів у БД: ${totalSnaps}_`,
+    `🕐 ${ft(h,m)} Київ  |  ${inW ? '✅ У вікні' : '⏸ Поза вікном'}`,
+    snap ? `₿ \`$${snap.btc_spot.toFixed(0)}\`  OTM \`$${snap.btc_otm_prem.toFixed(2)}\`` : '',
+    snap ? `Ξ \`$${snap.eth_spot.toFixed(0)}\`  OTM \`$${snap.eth_otm_prem.toFixed(2)}\`` : '',
+    d1500 ? `📌 Δ1500 мін \`$${d1500.min_strangle.toFixed(2)}\`  ${d1500.x2_hit ? '✅ X2!' : `ціль \`$${d1500.x2_target.toFixed(2)}\``}` : '',
+    `_📦 Записів: ${getTotalSnapshotCount()}_`,
   ].filter(Boolean).join('\n');
-
-  return bot.editMessageText(header, {
-    chat_id: chatId,
-    message_id: messageId,
-    parse_mode: 'Markdown',
-    reply_markup: mainMenu(),
-  }).catch(() => {});
 }
 
-// ── Callback handler ───────────────────────────────────────────────────────
+bot.onText(/\/start|\/menu/, async (msg: Message) => {
+  bot.sendMessage(msg.chat.id, menuHeader(), { parse_mode: 'Markdown', reply_markup: mainMenu() });
+});
+
 bot.on('callback_query', async (query: CallbackQuery) => {
   const chatId = query.message!.chat.id;
   const msgId  = query.message!.message_id;
   const data   = query.data!;
-
-  // Always answer to remove loading spinner
   bot.answerCallbackQuery(query.id).catch(() => {});
 
-  if (data === 'main_menu') {
-    const snap = getLatest();
-    await editMainMenu(chatId, msgId, snap);
-    return;
-  }
+  const edit = (text: string, menu: any = backMenu()) =>
+    bot.editMessageText(text, { chat_id: chatId, message_id: msgId, parse_mode: 'Markdown', reply_markup: menu }).catch(() => {});
 
-  if (data === 'refresh') {
-    await bot.editMessageText('⏳ Оновлюю дані...', {
-      chat_id: chatId, message_id: msgId, parse_mode: 'Markdown'
-    }).catch(() => {});
-    const snap = await runCollect();
-    await editMainMenu(chatId, msgId, snap || getLatest());
-    return;
-  }
-
-  if (data === 'status') {
-    const snap = getLatest();
-    if (!snap) {
-      await bot.editMessageText('📭 Ще немає даних. Натисни 🔄 Оновити', {
-        chat_id: chatId, message_id: msgId,
-        reply_markup: backMenu(),
-      }).catch(() => {});
-      return;
-    }
-    const text = formatStatus(snap, snap.btc_iv_rank, snap.eth_iv_rank, COMMISSION);
-    await bot.editMessageText(text, {
-      chat_id: chatId, message_id: msgId,
-      parse_mode: 'Markdown', reply_markup: backMenu(),
-    }).catch(() => {});
-    return;
-  }
-
-  if (data === 'stats_day' || data === 'stats_week') {
-    const period = data === 'stats_day' ? 'day' : 'week';
-    const text = formatStats(period, COMMISSION);
-    await bot.editMessageText(text, {
-      chat_id: chatId, message_id: msgId,
-      parse_mode: 'Markdown', reply_markup: backMenu(),
-    }).catch(() => {});
-    return;
-  }
-
-  if (data === 'best' || data === 'x2stats') {
-    const text = formatBest(COMMISSION, data === 'x2stats');
-    await bot.editMessageText(text, {
-      chat_id: chatId, message_id: msgId,
-      parse_mode: 'Markdown', reply_markup: backMenu(),
-    }).catch(() => {});
-    return;
-  }
-
-  if (data === 'compare_exit') {
-    const text = formatCompareExit(COMMISSION);
-    await bot.editMessageText(text, {
-      chat_id: chatId, message_id: msgId,
-      parse_mode: 'Markdown', reply_markup: backMenu(),
-    }).catch(() => {});
-    return;
-  }
-
-  if (data === 'night_stats') {
-    const text = formatNightStats(COMMISSION);
-    await bot.editMessageText(text, {
-      chat_id: chatId, message_id: msgId,
-      parse_mode: 'Markdown', reply_markup: backMenu(),
-    }).catch(() => {});
-    return;
-  }
+  if (data === 'main_menu')    { await edit(menuHeader(), mainMenu()); return; }
+  if (data === 'refresh')      { await edit('⏳...', mainMenu()); await runCollect(); await edit(menuHeader(), mainMenu()); return; }
+  if (data === 'status')       { const s = getLatest(); await edit(s ? formatStatus(s, s.btc_iv_rank, s.eth_iv_rank, COMMISSION) : '📭 Немає даних'); return; }
+  if (data === 'deltas')       { await edit(formatDeltas(COMMISSION)); return; }
+  if (data === 'stats_day')    { await edit(formatStats('day',  COMMISSION)); return; }
+  if (data === 'stats_week')   { await edit(formatStats('week', COMMISSION)); return; }
+  if (data === 'best')         { await edit(formatBest(COMMISSION, false)); return; }
+  if (data === 'x2stats')      { await edit(formatBest(COMMISSION, true));  return; }
+  if (data === 'compare_exit') { await edit(formatCompareExit(COMMISSION)); return; }
+  if (data === 'night_stats')  { await edit(formatNightStats(COMMISSION));  return; }
 
   if (data === 'commission') {
-    await bot.editMessageText(
-      `⚙️ *Налаштування комісії*\n\nПоточна комісія: \`${(COMMISSION * 100).toFixed(0)}%\` за кожен ордер\n\nОбери нове значення:`,
-      {
-        chat_id: chatId, message_id: msgId,
-        parse_mode: 'Markdown',
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: '5%',  callback_data: 'set_commission_5' },
-              { text: '7%',  callback_data: 'set_commission_7' },
-              { text: '10%', callback_data: 'set_commission_10' },
-            ],
-            [{ text: '« Назад', callback_data: 'main_menu' }],
-          ]
-        }
-      }
-    ).catch(() => {});
+    await bot.editMessageText(`⚙️ *Комісія*\nПоточна: \`${(COMMISSION*100).toFixed(0)}%\`\n\nОбери:`, {
+      chat_id: chatId, message_id: msgId, parse_mode: 'Markdown',
+      reply_markup: { inline_keyboard: [
+        [{ text: '5%', callback_data: 'sc_5' }, { text: '7%', callback_data: 'sc_7' }, { text: '10%', callback_data: 'sc_10' }],
+        [{ text: '« Назад', callback_data: 'main_menu' }],
+      ]},
+    }).catch(() => {});
     return;
   }
-
-  if (data.startsWith('set_commission_')) {
-    const pct = parseInt(data.replace('set_commission_', ''));
-    COMMISSION = pct / 100;
-    const snap = getLatest();
-    await editMainMenu(chatId, msgId, snap || null);
-    return;
-  }
+  if (data.startsWith('sc_')) { COMMISSION = parseInt(data.slice(3)) / 100; await edit(menuHeader(), mainMenu()); return; }
 
   if (data === 'export') {
-    await bot.editMessageText('⏳ Генерую CSV...', {
-      chat_id: chatId, message_id: msgId,
-      reply_markup: backMenu(),
-    }).catch(() => {});
-
+    await edit('⏳ Генерую CSV...', backMenu());
     const snaps = getAllWindowSnapshots();
-    if (!snaps.length) {
-      await bot.sendMessage(chatId, '📭 Немає даних для експорту.');
-      return;
-    }
+    if (!snaps.length) { bot.sendMessage(chatId, '📭 Немає даних.'); return; }
+
+    const allD = getAllDeltas().reduce((m, d) => {
+      const key = `${d.date_str}-${d.delta}`;
+      m[key] = d; return m;
+    }, {} as Record<string, DailyDelta>);
 
     const filePath = path.join(process.env.DATA_DIR || './data', 'export.csv');
     const ws = createWriteStream(filePath);
-    const DOW_NAMES = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+    const DOWS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
 
-    const header = [
-      'timestamp','kyiv_time','day_of_week','in_window',
-      'btc_spot','btc_atm_prem','btc_otm_call_price','btc_otm_put_price','btc_otm_prem',
-      'btc_iv','btc_rv','btc_iv_rank',
-      'eth_spot','eth_atm_prem','eth_otm_call_price','eth_otm_put_price','eth_otm_prem',
-      'eth_iv','eth_rv','eth_iv_rank','bvol24h',
-      'construction_price_btc','x2_target_btc',
-      'construction_price_eth','x2_target_eth',
-    ].join(',');
-    ws.write(header + '\n');
+    ws.write([
+      'timestamp','kyiv_time','dow','btc_spot','btc_atm_prem',
+      'btc_otm_prem','btc_iv','btc_rv','btc_iv_rank',
+      'eth_spot','eth_otm_prem','eth_iv','bvol24h',
+      'd1000_strangle','d1500_strangle','d2000_strangle',
+      // daily delta summary columns (same for all rows of same day)
+      'd1000_min','d1000_entry','d1000_x2_target','d1000_x2_hit','d1000_x2_time','d1000_pnl',
+      'd1500_min','d1500_entry','d1500_x2_target','d1500_x2_hit','d1500_x2_time','d1500_pnl',
+      'd2000_min','d2000_entry','d2000_x2_target','d2000_x2_hit','d2000_x2_time','d2000_pnl',
+      'd1500_prem_at_20','d1500_prem_at_09',
+    ].join(',') + '\n');
 
-    // Group by day to calc daily min for construction price
-    const byDay: Record<string, Snapshot[]> = {};
     snaps.forEach(s => {
-      const d = new Date(s.ts).toDateString();
-      if (!byDay[d]) byDay[d] = [];
-      byDay[d].push(s);
-    });
-
-    const dayMins: Record<string, { btc: number; eth: number }> = {};
-    Object.entries(byDay).forEach(([day, daySnaps]) => {
-      const btcVals = daySnaps.map(s => s.btc_otm_prem).filter(v => v > 0);
-      const ethVals = daySnaps.map(s => s.eth_otm_prem).filter(v => v > 0);
-      dayMins[day] = {
-        btc: btcVals.length ? Math.min(...btcVals) : 0,
-        eth: ethVals.length ? Math.min(...ethVals) : 0,
+      const ds = new Date(s.ts).toISOString().slice(0,10);
+      const g = (d: number, key: keyof DailyDelta) => allD[`${ds}-${d}`]?.[key] ?? '';
+      const gt = (d: number, key: keyof DailyDelta) => {
+        const v = allD[`${ds}-${d}`]?.[key];
+        return v && typeof v === 'number' && v > 0 ? fmins(v) : '';
       };
-    });
-
-    snaps.forEach(s => {
-      const day = new Date(s.ts).toDateString();
-      const mins = dayMins[day] || { btc: 0, eth: 0 };
-      const btcConstr = mins.btc > 0 ? calcConstructionPrice(mins.btc) : 0;
-      const btcX2 = btcConstr > 0 ? calcX2Target(btcConstr) : 0;
-      const ethConstr = mins.eth > 0 ? calcConstructionPrice(mins.eth) : 0;
-      const ethX2 = ethConstr > 0 ? calcX2Target(ethConstr) : 0;
-
-      const row = [
-        new Date(s.ts).toISOString(),
-        `${String(s.kyiv_h).padStart(2,'0')}:${String(s.kyiv_m).padStart(2,'0')}`,
-        DOW_NAMES[s.dow], s.in_window,
-        s.btc_spot, s.btc_atm_prem, s.btc_otm_call_price, s.btc_otm_put_price, s.btc_otm_prem,
+      ws.write([
+        new Date(s.ts).toISOString(), ft(s.kyiv_h, s.kyiv_m), DOWS[s.dow],
+        s.btc_spot, s.btc_atm_prem, s.btc_otm_prem,
         s.btc_iv?.toFixed(4), s.btc_rv?.toFixed(4), s.btc_iv_rank,
-        s.eth_spot, s.eth_atm_prem, s.eth_otm_call_price, s.eth_otm_put_price, s.eth_otm_prem,
-        s.eth_iv?.toFixed(4), s.eth_rv?.toFixed(4), s.eth_iv_rank, s.bvol24h,
-        btcConstr.toFixed(2), btcX2.toFixed(2),
-        ethConstr.toFixed(2), ethX2.toFixed(2),
-      ].join(',');
-      ws.write(row + '\n');
+        s.eth_spot, s.eth_otm_prem, s.eth_iv?.toFixed(4), s.bvol24h,
+        s.d1000_strangle?.toFixed(2), s.d1500_strangle?.toFixed(2), s.d2000_strangle?.toFixed(2),
+        g(1000,'min_strangle'), g(1000,'entry'), g(1000,'x2_target'), g(1000,'x2_hit'), gt(1000,'x2_hit_time'), g(1000,'net_pnl'),
+        g(1500,'min_strangle'), g(1500,'entry'), g(1500,'x2_target'), g(1500,'x2_hit'), gt(1500,'x2_hit_time'), g(1500,'net_pnl'),
+        g(2000,'min_strangle'), g(2000,'entry'), g(2000,'x2_target'), g(2000,'x2_hit'), gt(2000,'x2_hit_time'), g(2000,'net_pnl'),
+        g(1500,'prem_at_20'), g(1500,'prem_at_09'),
+      ].join(',') + '\n');
     });
 
     ws.end(() => {
       bot.sendDocument(chatId, filePath, {}, {
-        filename: `okx_sentinel_${new Date().toISOString().slice(0,10)}.csv`,
+        filename: `sentinel_${new Date().toISOString().slice(0,10)}.csv`,
         contentType: 'text/csv',
-      }).catch(e => {
-        console.error(e);
-        bot.sendMessage(chatId, '❌ Помилка відправки файлу');
-      });
+      }).catch(console.error);
     });
-
-    // Restore menu
-    setTimeout(() => editMainMenu(chatId, msgId, getLatest()), 2000);
-    return;
+    setTimeout(() => edit(menuHeader(), mainMenu()), 3000);
   }
 });
 
-// ── /start and /menu ───────────────────────────────────────────────────────
-bot.onText(/\/start|\/menu/, async (msg: Message) => {
-  const snap = getLatest();
-  await sendMainMenu(msg.chat.id, snap);
-});
-
-// ── Cron: collect every 5 min ──────────────────────────────────────────────
+// ── Cron ───────────────────────────────────────────────────────────────────
 cron.schedule('*/5 * * * *', runCollect);
-
-// ── Cron: daily summary at 16:35 Kyiv (14:35 UTC winter) ──────────────────
 cron.schedule('35 14 * * *', () => {
-  const summary = formatDailySummary(COMMISSION);
-  if (summary) {
-    bot.sendMessage(CHAT_ID, summary, { parse_mode: 'Markdown' })
-      .then(() => sendMainMenu(parseInt(CHAT_ID), getLatest()))
-      .catch(console.error);
-  }
+  const s = formatDailySummary(COMMISSION);
+  if (s) bot.sendMessage(CHAT_ID, s, { parse_mode: 'Markdown' }).catch(console.error);
 });
 
 // ── Start ──────────────────────────────────────────────────────────────────
 console.log('🤖 OKX Sentinel Bot starting...');
-console.log(`📦 Total snapshots: ${getTotalSnapshotCount()}`);
-console.log(`💰 Commission: ${(COMMISSION * 100).toFixed(0)}%`);
-
-runCollect().then(snap => {
-  sendMainMenu(parseInt(CHAT_ID), snap).catch(console.error);
+runCollect().then(() => {
+  bot.sendMessage(CHAT_ID, menuHeader(), { parse_mode: 'Markdown', reply_markup: mainMenu() }).catch(console.error);
 });
-
-bot.on('polling_error', (err) => console.error('[TG polling]', err));
+bot.on('polling_error', err => console.error('[TG]', err));
