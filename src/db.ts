@@ -9,6 +9,12 @@ const db = new Database(path.join(DATA_DIR, 'sentinel.db'));
 db.pragma('journal_mode = WAL');
 db.pragma('synchronous = NORMAL');
 
+// Migrate: add max columns if they don't exist yet
+try {
+  db.exec('ALTER TABLE daily_delta ADD COLUMN max_strangle REAL DEFAULT 0');
+  db.exec('ALTER TABLE daily_delta ADD COLUMN max_time INTEGER DEFAULT 0');
+} catch (_) { /* columns already exist */ }
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS snapshots (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,6 +79,10 @@ db.exec(`
     entry         REAL DEFAULT 0,
     x2_target     REAL DEFAULT 0,
 
+    -- Max price observed during window
+    max_strangle  REAL DEFAULT 0,
+    max_time      INTEGER DEFAULT 0, -- Kyiv minutes when max was seen
+
     -- X2 result
     x2_hit        INTEGER DEFAULT 0,
     x2_leg        TEXT DEFAULT '',   -- 'call' or 'put'
@@ -117,6 +127,7 @@ export interface DailyDelta {
   date_str: string; dow: number; delta: number;
   min_strangle: number; min_time: number; call_strike: number; put_strike: number;
   entry: number; x2_target: number;
+  max_strangle: number; max_time: number;
   x2_hit: number; x2_leg: string; x2_hit_time: number; x2_hit_price: number; net_pnl: number;
   prem_at_20: number; prem_at_09: number;
 }
@@ -260,3 +271,7 @@ function getKyivOffset(): number {
 }
 
 export default db;
+
+export function getAllSnapshots(): Snapshot[] {
+  return db.prepare('SELECT * FROM snapshots ORDER BY ts ASC').all() as Snapshot[];
+}

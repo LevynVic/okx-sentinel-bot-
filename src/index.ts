@@ -5,7 +5,7 @@ import {
   saveSnapshot, saveX2Event, upsertDailyDelta, markDeltaX2,
   updateDeltaPremAt20, updateDeltaPremAt09,
   getLatest, getToday, getAllWindowSnapshots, getTotalSnapshotCount,
-  getAllX2Events, getLastNDays, getTodayDeltas, getAllDeltas,
+  getAllX2Events, getLastNDays, getTodayDeltas, getAllDeltas, getAllSnapshots,
   calcIvRank, getKyivDateStr,
   Snapshot, X2Event, DailyDelta
 } from './db';
@@ -306,59 +306,143 @@ bot.on('callback_query', async (query: CallbackQuery) => {
   }
   if (data.startsWith('sc_')) { COMMISSION = parseInt(data.slice(3)) / 100; await edit(menuHeader(), mainMenu()); return; }
 
-  if (data === 'export') {
-    await edit('⏳ Генерую CSV...', backMenu());
-    const snaps = getAllWindowSnapshots();
-    if (!snaps.length) { bot.sendMessage(chatId, '📭 Немає даних.'); return; }
+if (data === 'export') {
+    await edit('⏳ Генерую CSV...\nЦе може зайняти кілька секунд...', backMenu());
 
-    const allD = getAllDeltas().reduce((m, d) => {
-      const key = `${d.date_str}-${d.delta}`;
-      m[key] = d; return m;
+    const allSnaps = getAllSnapshots();
+    const allD     = getAllDeltas();
+
+    if (!allSnaps.length) {
+      bot.sendMessage(chatId, '📭 Немає даних. Бот ще не зібрав жодного snapshot.');
+      await edit(menuHeader(), mainMenu());
+      return;
+    }
+
+    const DOWS   = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+    const dataDir = process.env.DATA_DIR || './data';
+    const dateTag = new Date().toISOString().slice(0, 10);
+
+    // ── FILE 1: snapshots.csv — all rows ever collected ──────────────────
+    const snapPath = path.join(dataDir, 'snapshots.csv');
+    const snapWs   = createWriteStream(snapPath);
+
+    const deltaByKey = allD.reduce((m, d) => {
+      m[`${d.date_str}-${d.delta}`] = d; return m;
     }, {} as Record<string, DailyDelta>);
 
-    const filePath = path.join(process.env.DATA_DIR || './data', 'export.csv');
-    const ws = createWriteStream(filePath);
-    const DOWS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
-
-    ws.write([
-      'timestamp','kyiv_time','dow','btc_spot','btc_atm_prem',
+    snapWs.write([
+      'timestamp','kyiv_date','kyiv_time','dow','in_window',
+      'btc_spot','btc_atm_prem',
+      'btc_otm_call_strike','btc_otm_call_price',
+      'btc_otm_put_strike','btc_otm_put_price',
       'btc_otm_prem','btc_iv','btc_rv','btc_iv_rank',
-      'eth_spot','eth_otm_prem','eth_iv','bvol24h',
-      'd1000_strangle','d1500_strangle','d2000_strangle',
-      // daily delta summary columns (same for all rows of same day)
-      'd1000_min','d1000_entry','d1000_x2_target','d1000_x2_hit','d1000_x2_time','d1000_pnl',
-      'd1500_min','d1500_entry','d1500_x2_target','d1500_x2_hit','d1500_x2_time','d1500_pnl',
-      'd2000_min','d2000_entry','d2000_x2_target','d2000_x2_hit','d2000_x2_time','d2000_pnl',
+      'eth_spot','eth_atm_prem',
+      'eth_otm_call_strike','eth_otm_call_price',
+      'eth_otm_put_strike','eth_otm_put_price',
+      'eth_otm_prem','eth_iv','eth_rv','eth_iv_rank',
+      'bvol24h',
+      'd1000_call_price','d1000_put_price','d1000_strangle',
+      'd1500_call_price','d1500_put_price','d1500_strangle',
+      'd2000_call_price','d2000_put_price','d2000_strangle',
+      'd1000_day_min','d1000_day_min_time','d1000_day_max','d1000_day_max_time','d1000_day_entry','d1000_day_x2_target','d1000_day_x2_hit','d1000_day_x2_time','d1000_day_pnl',
+      'd1500_day_min','d1500_day_min_time','d1500_day_max','d1500_day_max_time','d1500_day_entry','d1500_day_x2_target','d1500_day_x2_hit','d1500_day_x2_time','d1500_day_pnl',
+      'd2000_day_min','d2000_day_min_time','d2000_day_max','d2000_day_max_time','d2000_day_entry','d2000_day_x2_target','d2000_day_x2_hit','d2000_day_x2_time','d2000_day_pnl',
       'd1500_prem_at_20','d1500_prem_at_09',
     ].join(',') + '\n');
 
-    snaps.forEach(s => {
-      const ds = new Date(s.ts).toISOString().slice(0,10);
-      const g = (d: number, key: keyof DailyDelta) => allD[`${ds}-${d}`]?.[key] ?? '';
-      const gt = (d: number, key: keyof DailyDelta) => {
-        const v = allD[`${ds}-${d}`]?.[key];
-        return v && typeof v === 'number' && v > 0 ? fmins(v) : '';
+    allSnaps.forEach(s => {
+      const dt = new Date(s.ts);
+      const ds = dt.toISOString().slice(0, 10);
+      const g  = (delta: number, key: keyof DailyDelta) => deltaByKey[`${ds}-${delta}`]?.[key] ?? '';
+      const gt = (delta: number, key: keyof DailyDelta) => {
+        const v = deltaByKey[`${ds}-${delta}`]?.[key];
+        return (v && typeof v === 'number' && v > 0) ? fmins(v) : '';
       };
-      ws.write([
-        new Date(s.ts).toISOString(), ft(s.kyiv_h, s.kyiv_m), DOWS[s.dow],
-        s.btc_spot, s.btc_atm_prem, s.btc_otm_prem,
-        s.btc_iv?.toFixed(4), s.btc_rv?.toFixed(4), s.btc_iv_rank,
-        s.eth_spot, s.eth_otm_prem, s.eth_iv?.toFixed(4), s.bvol24h,
-        s.d1000_strangle?.toFixed(2), s.d1500_strangle?.toFixed(2), s.d2000_strangle?.toFixed(2),
-        g(1000,'min_strangle'), g(1000,'entry'), g(1000,'x2_target'), g(1000,'x2_hit'), gt(1000,'x2_hit_time'), g(1000,'net_pnl'),
-        g(1500,'min_strangle'), g(1500,'entry'), g(1500,'x2_target'), g(1500,'x2_hit'), gt(1500,'x2_hit_time'), g(1500,'net_pnl'),
-        g(2000,'min_strangle'), g(2000,'entry'), g(2000,'x2_target'), g(2000,'x2_hit'), gt(2000,'x2_hit_time'), g(2000,'net_pnl'),
+      snapWs.write([
+        dt.toISOString(), ds, ft(s.kyiv_h, s.kyiv_m), DOWS[s.dow], s.in_window,
+        s.btc_spot, s.btc_atm_prem,
+        s.btc_otm_call_strike, s.btc_otm_call_price,
+        s.btc_otm_put_strike,  s.btc_otm_put_price,
+        s.btc_otm_prem, s.btc_iv?.toFixed(4), s.btc_rv?.toFixed(4), s.btc_iv_rank,
+        s.eth_spot, s.eth_atm_prem,
+        s.eth_otm_call_strike, s.eth_otm_call_price,
+        s.eth_otm_put_strike,  s.eth_otm_put_price,
+        s.eth_otm_prem, s.eth_iv?.toFixed(4), s.eth_rv?.toFixed(4), s.eth_iv_rank,
+        s.bvol24h,
+        (s.d1000_call_price||0).toFixed(2), (s.d1000_put_price||0).toFixed(2), (s.d1000_strangle||0).toFixed(2),
+        (s.d1500_call_price||0).toFixed(2), (s.d1500_put_price||0).toFixed(2), (s.d1500_strangle||0).toFixed(2),
+        (s.d2000_call_price||0).toFixed(2), (s.d2000_put_price||0).toFixed(2), (s.d2000_strangle||0).toFixed(2),
+        g(1000,'min_strangle'), gt(1000,'min_time'), g(1000,'max_strangle'), gt(1000,'max_time'), g(1000,'entry'), g(1000,'x2_target'), g(1000,'x2_hit'), gt(1000,'x2_hit_time'), g(1000,'net_pnl'),
+        g(1500,'min_strangle'), gt(1500,'min_time'), g(1500,'max_strangle'), gt(1500,'max_time'), g(1500,'entry'), g(1500,'x2_target'), g(1500,'x2_hit'), gt(1500,'x2_hit_time'), g(1500,'net_pnl'),
+        g(2000,'min_strangle'), gt(2000,'min_time'), g(2000,'max_strangle'), gt(2000,'max_time'), g(2000,'entry'), g(2000,'x2_target'), g(2000,'x2_hit'), gt(2000,'x2_hit_time'), g(2000,'net_pnl'),
         g(1500,'prem_at_20'), g(1500,'prem_at_09'),
       ].join(',') + '\n');
     });
 
-    ws.end(() => {
-      bot.sendDocument(chatId, filePath, {}, {
-        filename: `sentinel_${new Date().toISOString().slice(0,10)}.csv`,
-        contentType: 'text/csv',
-      }).catch(console.error);
+    // ── FILE 2: daily_summary.csv — one row per day per delta ────────────
+    const summPath = path.join(dataDir, 'daily_summary.csv');
+    const summWs   = createWriteStream(summPath);
+
+    summWs.write([
+      'date','dow',
+      'd1000_min_strangle','d1000_min_time','d1000_max_strangle','d1000_max_time','d1000_entry','d1000_x2_target','d1000_x2_hit','d1000_x2_leg','d1000_x2_time','d1000_net_pnl',
+      'd1500_min_strangle','d1500_min_time','d1500_max_strangle','d1500_max_time','d1500_entry','d1500_x2_target','d1500_x2_hit','d1500_x2_leg','d1500_x2_time','d1500_net_pnl',
+      'd2000_min_strangle','d2000_entry','d2000_max_strangle','d2000_max_time','d2000_entry','d2000_x2_target','d2000_x2_hit','d2000_x2_leg','d2000_x2_time','d2000_net_pnl',
+      'd1500_prem_at_20','d1500_prem_at_09',
+    ].join(',') + '\n');
+
+    const byDate: Record<string, Record<number, DailyDelta>> = {};
+    allD.forEach(d => {
+      if (!byDate[d.date_str]) byDate[d.date_str] = {};
+      byDate[d.date_str][d.delta] = d;
     });
-    setTimeout(() => edit(menuHeader(), mainMenu()), 3000);
+
+    Object.entries(byDate).sort(([a],[b]) => a.localeCompare(b)).forEach(([date, deltas]) => {
+      const dow = deltas[1500]?.dow ?? deltas[1000]?.dow ?? 0;
+      const gd  = (delta: number, key: keyof DailyDelta) => deltas[delta]?.[key] ?? '';
+      const gdt = (delta: number, key: keyof DailyDelta) => {
+        const v = deltas[delta]?.[key];
+        return (v && typeof v === 'number' && v > 0) ? fmins(v) : '';
+      };
+      summWs.write([
+        date, DOWS[dow],
+        gd(1000,'min_strangle'), gdt(1000,'min_time'), gd(1000,'max_strangle'), gdt(1000,'max_time'), gd(1000,'entry'), gd(1000,'x2_target'), gd(1000,'x2_hit'), gd(1000,'x2_leg'), gdt(1000,'x2_hit_time'), gd(1000,'net_pnl'),
+        gd(1500,'min_strangle'), gdt(1500,'min_time'), gd(1500,'max_strangle'), gdt(1500,'max_time'), gd(1500,'entry'), gd(1500,'x2_target'), gd(1500,'x2_hit'), gd(1500,'x2_leg'), gdt(1500,'x2_hit_time'), gd(1500,'net_pnl'),
+        gd(2000,'min_strangle'), gdt(2000,'min_time'), gd(2000,'max_strangle'), gdt(2000,'max_time'), gd(2000,'entry'), gd(2000,'x2_target'), gd(2000,'x2_hit'), gd(2000,'x2_leg'), gdt(2000,'x2_hit_time'), gd(2000,'net_pnl'),
+        gd(1500,'prem_at_20'), gd(1500,'prem_at_09'),
+      ].join(',') + '\n');
+    });
+
+    // ── Send both files ───────────────────────────────────────────────────
+    await new Promise<void>(resolve => snapWs.end(resolve));
+    await new Promise<void>(resolve => summWs.end(resolve));
+
+    const windowCount = allSnaps.filter(s => s.in_window === 1).length;
+    const nightCount  = allSnaps.length - windowCount;
+    const daysCount   = Object.keys(byDate).length;
+
+    await bot.sendMessage(chatId,
+      `📊 *Експорт готовий*\n` +
+      `📦 Всього рядків: \`${allSnaps.length}\`\n` +
+      `✅ Вікно 10:30–16:30: \`${windowCount}\`\n` +
+      `🌙 Вночі/ранок: \`${nightCount}\`\n` +
+      `📅 Торгових днів: \`${daysCount}\``,
+      { parse_mode: 'Markdown' }
+    );
+
+    // snapshots.csv — detailed every-5-min data
+    await bot.sendDocument(chatId, snapPath, {}, {
+      filename: `snapshots_${dateTag}.csv`,
+      contentType: 'text/csv',
+    });
+
+    // daily_summary.csv — one row per day, delta results
+    await bot.sendDocument(chatId, summPath, {}, {
+      filename: `daily_summary_${dateTag}.csv`,
+      contentType: 'text/csv',
+    });
+
+    await edit(menuHeader(), mainMenu());
   }
 });
 

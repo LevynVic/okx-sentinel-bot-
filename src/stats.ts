@@ -100,14 +100,27 @@ export function formatDeltas(commission: number): string {
     const hits  = rows.filter(r => r.x2_hit === 1);
     const hitPct = ((hits.length / total) * 100).toFixed(0);
 
-    const avgMins = hits.length
+    // X2 avg time
+    const avgX2Mins = hits.length
       ? Math.round(hits.reduce((s,r) => s + r.x2_hit_time, 0) / hits.length)
       : 0;
     const avgPnl = hits.length
       ? hits.reduce((s,r) => s + r.net_pnl, 0) / hits.length
       : 0;
-    const avgMinStr = allD.filter(d=>d.delta===delta&&d.min_strangle>0).map(d=>d.min_strangle);
-    const avgMin = avgMinStr.length ? avgMinStr.reduce((a,b)=>a+b)/avgMinStr.length : 0;
+
+    // Min strangle avg + avg time
+    const minRows = rows.filter(r => r.min_strangle > 0);
+    const avgMin  = minRows.length ? minRows.reduce((a,r) => a + r.min_strangle, 0) / minRows.length : 0;
+    const avgMinTime = minRows.length
+      ? Math.round(minRows.reduce((s,r) => s + r.min_time, 0) / minRows.length)
+      : 0;
+
+    // Max strangle avg + avg time
+    const maxRows = rows.filter(r => r.max_strangle > 0);
+    const avgMax  = maxRows.length ? maxRows.reduce((a,r) => a + r.max_strangle, 0) / maxRows.length : 0;
+    const avgMaxTime = maxRows.length
+      ? Math.round(maxRows.reduce((s,r) => s + r.max_time, 0) / maxRows.length)
+      : 0;
 
     // By day of week
     const dowHits: Record<number,number[]> = {};
@@ -123,8 +136,9 @@ export function formatDeltas(commission: number): string {
 
     return [
       `*Δ${delta}*${delta === 1500 ? ' ← основна' : ''}`,
-      `  X2: \`${hits.length}/${total}\` (\`${hitPct}%\`)  Avg час: \`${fmin(avgMins)}\``,
-      `  Avg P&L: \`${avgPnl >= 0 ? '+' : ''}${f$(avgPnl)}\`  Avg мін стренгл: \`${f$(avgMin)}\``,
+      `  📉 Мін avg: \`${f$(avgMin)}\` о \`${fmin(avgMinTime)}\``,
+      `  📈 Макс avg: \`${f$(avgMax)}\` о \`${fmin(avgMaxTime)}\``,
+      `  🎯 X2: \`${hits.length}/${total}\` (\`${hitPct}%\`)  Avg час: \`${fmin(avgX2Mins)}\`  Avg P&L: \`${avgPnl >= 0 ? '+' : ''}${f$(avgPnl)}\``,
       `  По днях: ${dowStr || '—'}`,
     ].join('\n');
   }).filter(Boolean);
@@ -305,8 +319,12 @@ export function formatDailySummary(commission: number): string {
     const result = d.x2_hit
       ? `✅ X2 о ${fmin(d.x2_hit_time)}  P&L \`+${f$(d.net_pnl)}\``
       : `❌ не досягнуто (ціль \`${f$(d.x2_target)}\`)`;
-    return `  Δ${d.delta}: мін \`${f$(d.min_strangle)}\` → вхід \`${f$(d.entry)}\` — ${result}${d.delta===1500?' ← осн.':''}`;
-  });
+    return [
+      `  Δ${d.delta}${d.delta===1500?' ← осн.':''}:`,
+      `    📉 Мін \`${f$(d.min_strangle)}\` о ${fmin(d.min_time)}  📈 Макс \`${f$(d.max_strangle)}\` о ${fmin(d.max_time)}`,
+      `    🏗 Вхід \`${f$(d.entry)}\` — ${result}`,
+    ].join('\n');
+  });;
 
   return [
     `📋 *Підсумок дня — ${DOW[new Date().getDay()]}*`,
